@@ -778,7 +778,7 @@ ProgramIndexService* ProgramIndexService::singleton = nullptr;
 
 ProgramIndexService::ProgramIndexService() {
 	singleton = this;
-	current.instantiate(); // empty index, so readers never null-check
+	current.instantiate();
 }
 
 ProgramIndexService::~ProgramIndexService() {
@@ -925,6 +925,7 @@ Vector<String> ProgramIndexService::commit() {
 	{
 		MutexLock lock(mutex);
 		current = built;
+		current_epoch.set(epoch);
 		for (const KeyValue<String, DependencySet>& S : script_deps) {
 			bool holds = true;
 			for (const KeyValue<Query, Fingerprint>& D : S.value.deps) {

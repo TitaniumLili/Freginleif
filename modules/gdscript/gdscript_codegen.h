@@ -149,6 +149,7 @@ public:
 	virtual void write_load_type_args(int p_count) = 0;
 	virtual void write_load_instance_type_args(int p_count) = 0;
 	virtual void write_call_on_type_arg(const Address& p_target, const GDScriptDataType& p_type, const StringName& p_method, const Vector<Address>& p_arguments) = 0;
+	virtual void write_load_type_arg_value(const Address& p_target, const GDScriptDataType& p_type) = 0;
 	virtual void write_construct_typed_array(const Address &p_target, const GDScriptDataType &p_element_type, const Vector<Address> &p_arguments) = 0;
 	virtual void write_construct_dictionary(const Address &p_target, const Vector<Address> &p_arguments) = 0;
 	virtual void write_construct_typed_dictionary(const Address &p_target, const GDScriptDataType &p_key_type, const GDScriptDataType &p_value_type, const Vector<Address> &p_arguments) = 0;
@@ -176,7 +177,8 @@ public:
 
 	virtual void start_inline_call(const Address& p_result_target) = 0;
 	///must only be called while an inline call frame is active!
-	virtual void write_inline_return(const Address& p_return_value, bool p_use_conversion) = 0;
+	virtual void write_inline_return(const Address& p_return_value, bool p_use_conversion, bool p_is_tail) = 0;
+	virtual Address get_inline_return_target() const = 0;
 	virtual void end_inline_call() = 0;
 
 #ifdef DEBUG_ENABLED

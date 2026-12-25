@@ -352,9 +352,23 @@ class GDScriptByteCodeGenerator : public GDScriptCodeGenerator {
 		return pos;
 	}
 
+	void _write_trait_check(const Address& p_source, const GDScriptDataType& p_type);
+
+	static bool _same_enums(const ContainerTypeValidate& p_a, const ContainerTypeValidate& p_b) {
+		if (p_a.enum_id != p_b.enum_id) {
+			return false;
+		}
+		for (int i = 0; i < p_a.nested_types.size(); i++) {
+			if (!_same_enums(p_a.nested_types[i], p_b.nested_types[i])) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	int get_container_validator_pos(const ContainerTypeValidate& p_validator) {
 		for (int i = 0; i < container_validators.size(); i++) {
-			if (container_validators[i] == p_validator) {
+			if (container_validators[i] == p_validator && _same_enums(container_validators[i], p_validator)) {
 				return i;
 			}
 		}
@@ -388,7 +402,7 @@ class GDScriptByteCodeGenerator : public GDScriptCodeGenerator {
 		lambdas_map[p_lambda_function] = pos;
 		return pos;
 	}
-
+	
 	CallTarget get_call_target(const Address &p_target, Variant::Type p_type = Variant::NIL);
 
 	int address_of(const Address &p_address) {
@@ -590,6 +604,7 @@ public:
 	virtual void write_load_type_args(int p_count) override;
 	virtual void write_load_instance_type_args(int p_count) override;
 	virtual void write_call_on_type_arg(const Address& p_target, const GDScriptDataType& p_type, const StringName& p_method, const Vector<Address>& p_arguments) override;
+	virtual void write_load_type_arg_value(const Address& p_target, const GDScriptDataType& p_type) override;
 	virtual void write_await(const Address &p_target, const Address &p_operand) override;
 	virtual void write_if(const Address &p_condition) override;
 	virtual void write_else() override;
@@ -611,7 +626,8 @@ public:
 	virtual void write_return(const Address &p_return_value, bool p_use_conversion) override;
 
 	virtual void start_inline_call(const Address& p_result_target) override;
-	virtual void write_inline_return(const Address& p_return_value, bool p_use_conversion) override;
+	virtual void write_inline_return(const Address& p_return_value, bool p_use_conversion, bool p_is_tail) override;
+	virtual Address get_inline_return_target() const override;
 	virtual void end_inline_call() override;
 
 #ifdef DEBUG_ENABLED

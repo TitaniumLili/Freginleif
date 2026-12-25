@@ -31,6 +31,7 @@
 #include "gdscript_byte_codegen.h"
 
 #include "core/object/class_db.h"
+#include "core/variant/container_type_validate.h"
 
 static ContainerTypeValidate _make_element_validator(const GDScriptDataType& p_type) {
 	return p_type.make_element_validator();
@@ -216,7 +217,8 @@ GDScriptFunction *GDScriptByteCodeGenerator::write_end() {
 	append_opcode(GDScriptFunction::OPCODE_END);
 
 #ifdef DEBUG_ENABLED
-	for (GDScriptFunction::InlineCall& call : function->inline_calls) {
+	for (int i = 0; i < function->inline_calls.size(); i++) {
+		GDScriptFunction::InlineCall& call = function->inline_calls.write[i];
 		if (call.result_temporary >= 0) {
 			call.result_address = call.result_temporary + max_locals + GDScriptFunction::FIXED_ADDRESSES_MAX;
 		}
@@ -528,10 +530,10 @@ void GDScriptByteCodeGenerator::write_type_adjust(const Address &p_target, Varia
 			append_opcode(GDScriptFunction::OPCODE_TYPE_ADJUST_TRANSFORM2D);
 			break;
 		case Variant::VECTOR4:
-			append_opcode(GDScriptFunction::OPCODE_TYPE_ADJUST_VECTOR3);
+			append_opcode(GDScriptFunction::OPCODE_TYPE_ADJUST_VECTOR4);
 			break;
 		case Variant::VECTOR4I:
-			append_opcode(GDScriptFunction::OPCODE_TYPE_ADJUST_VECTOR3I);
+			append_opcode(GDScriptFunction::OPCODE_TYPE_ADJUST_VECTOR4I);
 			break;
 		case Variant::PLANE:
 			append_opcode(GDScriptFunction::OPCODE_TYPE_ADJUST_PLANE);
@@ -703,6 +705,14 @@ void GDScriptByteCodeGenerator::write_binary_operator(const Address &p_target, V
 }
 
 void GDScriptByteCodeGenerator::write_type_test(const Address &p_target, const Address &p_source, const GDScriptDataType &p_type) {
+	if (p_type.generic_param_index >= 0 || (p_type.kind == GDScriptDataType::VARIANT && !p_type.trait_names.is_empty()) || !p_type.enum_values.is_empty()) {
+		append_opcode(GDScriptFunction::OPCODE_TYPE_TEST_GENERIC);
+		append(p_target);
+		append(p_source);
+		append(VALIDATOR_OPERAND(_make_element_validator(p_type)));
+		return;
+	}
+
 	switch (p_type.kind) {
 		case GDScriptDataType::BUILTIN: {
 			if (p_type.builtin_type == Variant::ARRAY && p_type.has_container_element_type(0)) {
@@ -1011,6 +1021,15 @@ void GDScriptByteCodeGenerator::write_get_static_variable(const Address &p_targe
 	append(p_index);
 }
 
+void GDScriptByteCodeGenerator::_write_trait_check(const Address& p_source, const GDScriptDataType& p_type) {
+	if (p_type.trait_names.is_empty()) {
+		return;
+	}
+	append_opcode(GDScriptFunction::OPCODE_CHECK_GENERIC_INSTANCE);
+	append(p_source);
+	append(VALIDATOR_OPERAND(_make_element_validator(p_type)));
+}
+
 void GDScriptByteCodeGenerator::write_assign_with_conversion(const Address &p_target, const Address &p_source) {
 
 	///[Monarch] the user only hits this case if there is a generic parameter as the function param
@@ -1021,6 +1040,8 @@ void GDScriptByteCodeGenerator::write_assign_with_conversion(const Address &p_ta
 		write_assign(p_target, p_source);
 		return;
 	}
+
+	_write_trait_check(p_source, p_target.type);
 
 	switch (p_target.type.kind) {
 		case GDScriptDataType::BUILTIN: {
@@ -1042,13 +1063,10 @@ void GDScriptByteCodeGenerator::write_assign_with_conversion(const Address &p_ta
 			}
 		} break;
 		case GDScriptDataType::NATIVE: {
-			int class_idx = GDScriptLanguage::get_singleton()->get_global_map()[p_target.type.native_type];
-			Variant nc = GDScriptLanguage::get_singleton()->get_global_array()[class_idx];
-			class_idx = get_constant_pos(nc) | (GDScriptFunction::ADDR_TYPE_CONSTANT << GDScriptFunction::ADDR_BITS);
 			append_opcode(GDScriptFunction::OPCODE_ASSIGN_TYPED_NATIVE);
 			append(p_target);
 			append(p_source);
-			append(class_idx);
+			append(p_target.type.native_type);
 		} break;
 		case GDScriptDataType::SCRIPT:
 		case GDScriptDataType::GDSCRIPT: {
@@ -1078,6 +1096,8 @@ void GDScriptByteCodeGenerator::write_assign_with_conversion(const Address &p_ta
 }
 
 void GDScriptByteCodeGenerator::write_assign(const Address &p_target, const Address &p_source) {
+	_write_trait_check(p_source, p_target.type);
+
 	if (p_target.type.kind == GDScriptDataType::BUILTIN && p_target.type.builtin_type == Variant::ARRAY && p_target.type.has_container_element_type(0)) {
 		append_opcode(GDScriptFunction::OPCODE_ASSIGN_TYPED_ARRAY);
 		append(p_target);
@@ -1160,10 +1180,8 @@ void GDScriptByteCodeGenerator::write_cast(const Address &p_target, const Addres
 			index = p_type.builtin_type;
 		} break;
 		case GDScriptDataType::NATIVE: {
-			int class_idx = GDScriptLanguage::get_singleton()->get_global_map()[p_type.native_type];
-			Variant nc = GDScriptLanguage::get_singleton()->get_global_array()[class_idx];
 			append_opcode(GDScriptFunction::OPCODE_CAST_TO_NATIVE);
-			index = get_constant_pos(nc) | (GDScriptFunction::ADDR_TYPE_CONSTANT << GDScriptFunction::ADDR_BITS);
+			index = get_name_map_pos(p_type.native_type);
 		} break;
 		case GDScriptDataType::SCRIPT:
 		case GDScriptDataType::GDSCRIPT: {
@@ -1603,6 +1621,7 @@ void GDScriptByteCodeGenerator::write_construct_typed_array(const Address &p_tar
 	for (int i = 0; i < p_arguments.size(); i++) {
 		append(p_arguments[i]);
 	}
+
 	CallTarget ct = get_call_target(p_target);
 	append(ct.target);
 	append(p_arguments.size());
@@ -1658,6 +1677,12 @@ void GDScriptByteCodeGenerator::write_call_on_type_arg(const Address& p_target, 
 	append(VALIDATOR_OPERAND(_make_element_validator(p_type)));
 	append(p_method);
 	ct.cleanup();
+}
+
+void GDScriptByteCodeGenerator::write_load_type_arg_value(const Address& p_target, const GDScriptDataType& p_type) {
+	append_opcode(GDScriptFunction::OPCODE_LOAD_TYPE_ARG_VALUE);
+	append(p_target);
+	append(VALIDATOR_OPERAND(_make_element_validator(p_type)));
 }
 
 void GDScriptByteCodeGenerator::write_load_instance_type_args(int p_count) {
@@ -1996,6 +2021,8 @@ void GDScriptByteCodeGenerator::write_newline(int p_line) {
 }
 
 void GDScriptByteCodeGenerator::write_return(const Address &p_return_value, bool p_use_conversion) {
+	_write_trait_check(p_return_value, function->return_type);
+
 	if (!p_use_conversion) {
 		append_opcode(GDScriptFunction::OPCODE_RETURN);
 		append(p_return_value);
@@ -2006,7 +2033,9 @@ void GDScriptByteCodeGenerator::write_return(const Address &p_return_value, bool
 
 	switch (return_type.kind) {
 		case GDScriptDataType::VARIANT: {
-			ERR_PRINT("Compiler bug: Unresolved return.");
+			if (return_type.trait_names.is_empty()) {
+				ERR_PRINT("Compiler bug: Unresolved return.");
+			}
 
 			// Shouldn't get here, but fail-safe to a regular return.
 			append_opcode(GDScriptFunction::OPCODE_RETURN);
@@ -2028,13 +2057,9 @@ void GDScriptByteCodeGenerator::write_return(const Address &p_return_value, bool
 			}
 		} break;
 		case GDScriptDataType::NATIVE: {
-			const int nc_idx = GDScriptLanguage::get_singleton()->get_global_map()[return_type.native_type];
-			const Variant nc = GDScriptLanguage::get_singleton()->get_global_array()[nc_idx];
-			const int class_idx = get_constant_pos(nc) | (GDScriptFunction::ADDR_TYPE_CONSTANT << GDScriptFunction::ADDR_BITS);
-
 			append_opcode(GDScriptFunction::OPCODE_RETURN_TYPED_NATIVE);
 			append(p_return_value);
-			append(class_idx);
+			append(return_type.native_type);
 		} break;
 		case GDScriptDataType::SCRIPT:
 		case GDScriptDataType::GDSCRIPT: {
@@ -2081,13 +2106,23 @@ void GDScriptByteCodeGenerator::start_inline_call(const Address& p_result_target
 	current_inline_returns_to_patch.push_back(frame);
 }
 
-void GDScriptByteCodeGenerator::write_inline_return(const Address& p_return_value, bool p_use_conversion) {
-	if (current_inline_returns_to_patch.back()->get().target.mode != Address::NIL) {
+GDScriptCodeGenerator::Address GDScriptByteCodeGenerator::get_inline_return_target() const {
+	return current_inline_returns_to_patch.back()->get().target;
+}
+
+void GDScriptByteCodeGenerator::write_inline_return(const Address& p_return_value, bool p_use_conversion, bool p_is_tail) {
+	const Address target = current_inline_returns_to_patch.back()->get().target;
+	const bool already_there = p_return_value.mode == target.mode && p_return_value.address == target.address;
+	if (target.mode != Address::NIL && !already_there) {
 		if (p_use_conversion) {
 			write_assign_with_conversion(current_inline_returns_to_patch.back()->get().target, p_return_value);
 		} else {
 			write_assign(current_inline_returns_to_patch.back()->get().target, p_return_value);
 		}
+	}
+
+	if (p_is_tail) {
+		return;
 	}
 
 	append_opcode(GDScriptFunction::OPCODE_JUMP);

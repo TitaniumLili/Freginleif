@@ -40,13 +40,14 @@
 #include "core/variant/container_type_validate.h"
 #include "core/variant/variant.h"
 
-struct ContainerType;
 class GDScriptInstance;
 class GDScript;
 
 class GDScriptDataType {
 public:
 	Vector<GDScriptDataType> container_element_types;
+	Vector<StringName> trait_names;
+	Vector<int64_t> enum_values;
 
 	enum Kind {
 		VARIANT, // Can be any type.
@@ -132,7 +133,9 @@ public:
 				native_type == p_other.native_type &&
 				enum_native_type == p_other.enum_native_type &&
 				(script_type == p_other.script_type || script_type_ref == p_other.script_type_ref) &&
-				container_element_types == p_other.container_element_types;
+				container_element_types == p_other.container_element_types &&
+				trait_names == p_other.trait_names &&
+				enum_values == p_other.enum_values;
 	}
 
 	bool operator!=(const GDScriptDataType &p_other) const {
@@ -147,6 +150,8 @@ public:
 		script_type = p_other.script_type;
 		script_type_ref = p_other.script_type_ref;
 		container_element_types = p_other.container_element_types;
+		trait_names = p_other.trait_names;
+		enum_values = p_other.enum_values;
 		generic_param_index = p_other.generic_param_index;
 	}
 
@@ -368,6 +373,7 @@ public:
 		OPCODE_CHECK_GENERIC_INSTANCE,
 		OPCODE_TYPE_TEST_GENERIC,
 		OPCODE_CALL_ON_TYPE_ARG,
+		OPCODE_LOAD_TYPE_ARG_VALUE,
 		OPCODE_END,
 	};
 
@@ -569,9 +575,7 @@ public:
 	_FORCE_INLINE_ bool is_vararg() const { return _vararg_index >= 0; }
 	_FORCE_INLINE_ MethodInfo get_method_info() const { return method_info; }
 
-	///reports the USER-VISIBLE argument count! if this is a native-impl method, the implicit
-	///leading self slot is hidden from anything asking, same idea as GDScriptLambdaCallable
-	///subtracting captures.size() off of get_argument_count() for lambdas if you know about that
+	///reports the USER-VISIBLE argument count!
 	_FORCE_INLINE_ int get_argument_count() const { return _is_native_impl_method ? _argument_count - 1 : _argument_count; }
 	_FORCE_INLINE_ bool is_native_impl_method() const { return _is_native_impl_method; }
 	_FORCE_INLINE_ void set_is_native_impl_method(bool p_value) { _is_native_impl_method = p_value; }

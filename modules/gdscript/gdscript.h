@@ -161,6 +161,8 @@ private:
 #endif
 
 	GDScriptFunction *initializer = nullptr; // Direct pointer to `new()`/`_init()` member function, faster to locate.
+	GDScriptFunction *_get_function = nullptr; // Direct pointer to `_get()`.
+	GDScriptFunction *_set_function = nullptr; // Direct pointer to `_set()`.
 
 	GDScriptFunction *implicit_initializer = nullptr; // `@implicit_new()` special function.
 	GDScriptFunction *implicit_ready = nullptr; // `@implicit_ready()` special function.
@@ -442,7 +444,6 @@ class GDScriptLanguage : public ScriptLanguage {
 		Variant *stack = nullptr;
 		GDScriptFunction *function = nullptr;
 		GDScriptInstance *instance = nullptr;
-		int *ip = nullptr;
 		int *line = nullptr;
 		CallLevel *prev = nullptr; // Reverse linked list (stack).
 	};
@@ -469,6 +470,7 @@ class GDScriptLanguage : public ScriptLanguage {
 
 	mutable Mutex mutex;
 	Vector<StringName> interned_enum_names;
+	HashMap<int, Vector<int64_t>> enum_values_by_id;
 	HashMap<StringName, int> interned_enum_ids;
 
 	friend class GDScript;
@@ -518,16 +520,20 @@ public:
 
 	int get_or_add_enum_id(const StringName& p_enum_key);
 	StringName get_enum_name_from_id(int p_id) const;
+	void set_enum_values(int p_id, const Vector<int64_t>& p_values);
+	bool enum_has_value(int p_id, int64_t p_value) const;
 
 	void register_enum_impl_method(const StringName& p_enum_key, const StringName& p_method_name, GDScriptFunction* p_function);
 	void unregister_enum_impl_methods_for_function(GDScriptFunction* p_function);
 	bool has_enum_impl_methods(const StringName& p_enum_key) const;
 	GDScriptFunction* get_enum_impl_method(const StringName& p_enum_key, const StringName& p_method_name) const;
 
+#ifdef DEBUG_ENABLED
 	bool debug_break(const String &p_error, bool p_allow_continue = true);
 	bool debug_break_parse(const String &p_file, int p_line, const String &p_error);
+#endif
 
-	_FORCE_INLINE_ void enter_function(CallLevel *call_level, GDScriptInstance *p_instance, GDScriptFunction *p_function, Variant *p_stack, int *p_ip, int *p_line) {
+	_FORCE_INLINE_ void enter_function(CallLevel *call_level, GDScriptInstance *p_instance, GDScriptFunction *p_function, Variant *p_stack, int *p_line) {
 		if (!track_call_stack) {
 			return;
 		}
@@ -566,7 +572,6 @@ public:
 		call_level->stack = p_stack;
 		call_level->instance = p_instance;
 		call_level->function = p_function;
-		call_level->ip = p_ip;
 		call_level->line = p_line;
 		_call_stack_size++;
 	}
@@ -654,14 +659,9 @@ public:
 
 	/* EDITOR FUNCTIONS */
 #ifdef TOOLS_ENABLED
-	virtual EditorLanguage *get_editor_language() override;
+	virtual EditorLanguage *get_editor_language() const override;
 #endif // TOOLS_ENABLED
 
-	virtual Vector<String> get_reserved_words() const override;
-	virtual bool is_control_flow_keyword(const String &p_keywords) const override;
-	virtual Vector<String> get_comment_delimiters() const override;
-	virtual Vector<String> get_doc_comment_delimiters() const override;
-	virtual Vector<String> get_string_delimiters() const override;
 	virtual bool is_using_templates() override;
 	virtual Ref<Script> make_template(const String &p_template, const String &p_class_name, const String &p_base_class_name) const override;
 	virtual Vector<ScriptTemplate> get_built_in_templates(const StringName &p_object) override;
