@@ -1,3 +1,7 @@
+# IMPORTANT
+This version of Reginleif will not compile correctly, unless provided with the Steamworks SDK.
+This is intended only for Take Your Time Studios.
+
 # Reginleif Engine
 hello hello! Reginleif (pronounced, 'rain-leaf') is a little fork made for me and my friends! 'twas made because GDScript was a *little* lacking, and i discovered i had the free will to do things my way! what *is* my way, you ask? well, i've always had a love-hate relationship with GDScript. i truly love the rapid iteration capabilities it offers, but ah well, it lacks a *few* features, *ahem*, to help build the kind of systems heavy games i want to make.
 
