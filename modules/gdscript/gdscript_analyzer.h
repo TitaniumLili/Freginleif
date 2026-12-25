@@ -175,6 +175,7 @@ class GDScriptAnalyzer {
 	bool is_type_compatible_strict_collections(const GDScriptParser::DataType &p_target, const GDScriptParser::DataType &p_source);
 	void push_error(const String &p_message, const GDScriptParser::Node *p_origin = nullptr) const;
 	void push_error(const String &p_message, const GDScriptParser::Node *p_origin, int p_start_line, int p_start_column, int p_end_line, int p_end_column) const;
+	/// Marks all lines of `p_node` for being displayed as unsafe in the editor. This has no side effects in the analyzer and is a no-op in template builds.
 	void mark_node_unsafe(const GDScriptParser::Node *p_node) const;
 	void downgrade_node_type_source(GDScriptParser::ExpressionNode *p_node);
 	void mark_lambda_use_self();
@@ -215,6 +216,8 @@ public:
 	static bool is_component_class(const GDScriptParser::ClassNode* p_class);
 	void check_static_attach(const GDScriptParser::DataType& p_parent, const GDScriptParser::DataType& p_child, const GDScriptParser::Node* p_error_node);
 	static bool class_exists(const StringName &p_class);
+	static bool is_typed_callable_invoke_method(const StringName& p_method);
+	static bool typed_callable_invoke_returns_void(const StringName& p_method);
 
 	GDScriptAnalyzer(GDScriptParser *p_parser);
 	~GDScriptAnalyzer();

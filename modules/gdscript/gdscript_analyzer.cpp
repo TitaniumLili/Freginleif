@@ -746,6 +746,67 @@ static bool is_generic_fn_in_open_context(const GDScriptParser::DataType& p_gene
 	return p_generic.kind == GDScriptParser::DataType::GENERIC_TYPE && p_generic.generic_owner_function != nullptr && p_generic.generic_owner_function == p_current_fn;
 }
 
+static const GDScriptParser::IdentifierNode* find_generic_decl(const GDScriptParser::DataType& p_generic) {
+	if (p_generic.generic_owner_function != nullptr) {
+		for (const GDScriptParser::IdentifierNode* param : p_generic.generic_owner_function->generic_parameters) {
+			if (param != nullptr && param->name == p_generic.generic_param) {
+				return param;
+			}
+		}
+	}
+	if (p_generic.generic_owner_class != nullptr) {
+		for (const GDScriptParser::IdentifierNode* param : p_generic.generic_owner_class->generic_parameters) {
+			if (param != nullptr && param->name == p_generic.generic_param) {
+				return param;
+			}
+		}
+	}
+	return nullptr;
+}
+
+static bool is_constructor_call_node(const GDScriptParser::ExpressionNode* p_expression) {
+	return p_expression != nullptr && p_expression->type == GDScriptParser::Node::CALL && static_cast<const GDScriptParser::CallNode*>(p_expression)->function_name == SNAME("new");
+}
+
+static bool infer_bindings_from_expected_supertype(GDScriptParser::ClassNode* p_class, const GDScriptParser::DataType& p_expected, HashMap<StringName, GDScriptParser::DataType>& r_bindings) {
+	if (p_expected.kind != GDScriptParser::DataType::CLASS || p_expected.class_type == nullptr || p_expected.generic_type_bindings.is_empty()) {
+		return false;
+	}
+
+	HashMap<StringName, GDScriptParser::DataType> view;
+	for (GDScriptParser::IdentifierNode* param : p_class->generic_parameters) {
+		GDScriptParser::DataType generic;
+		generic.kind = GDScriptParser::DataType::GENERIC_TYPE;
+		generic.type_source = GDScriptParser::DataType::ANNOTATED_EXPLICIT;
+		generic.generic_param = param->name;
+		generic.generic_owner_class = p_class;
+		view[param->name] = generic;
+	}
+
+	for (GDScriptParser::ClassNode* walk = p_class; walk != nullptr; walk = walk->base_type.class_type) {
+		if (walk == p_expected.class_type || walk->fqcn == p_expected.class_type->fqcn) {
+			HashMap<StringName, GDScriptParser::DataType> inferred;
+			for (const KeyValue<StringName, GDScriptParser::DataType>& E : p_expected.generic_type_bindings) {
+				const GDScriptParser::DataType* pattern = view.getptr(E.key);
+				if (pattern == nullptr || !infer_generic_bindings_from_types(*pattern, E.value, inferred)) {
+					return false;
+				}
+			}
+			for (const KeyValue<StringName, GDScriptParser::DataType>& E : inferred) {
+				r_bindings[E.key] = E.value;
+			}
+			return true;
+		}
+
+		HashMap<StringName, GDScriptParser::DataType> next;
+		for (const KeyValue<StringName, GDScriptParser::DataType>& E : walk->base_type.generic_type_bindings) {
+			next[E.key] = resolve_generic_type(E.value, view);
+		}
+		view = next;
+	}
+	return false;
+}
+
 static bool param_type_still_has_open_generics(const GDScriptParser::DataType &p_type) {
     if (p_type.has_callable_signature) {
         for (int i = 0; i < p_type.callable_params.size(); i++) {
@@ -3294,7 +3355,7 @@ void GDScriptAnalyzer::resolve_assignable(GDScriptParser::AssignableNode *p_assi
 					downgrade_node_type_source(p_assignable->initializer);
 				}
 			} else if (!is_type_compatible(specified_type, initializer_type, true, p_assignable->initializer)) {
-				if (!is_constant && is_type_compatible(initializer_type, specified_type)) {
+				if (!is_constant && specified_type.kind != GDScriptParser::DataType::GENERIC_TYPE && initializer_type.kind != GDScriptParser::DataType::GENERIC_TYPE && is_type_compatible(initializer_type, specified_type)) {
 
 					///if the specified type is a generic class (or subclass of one) with fixed bindings,
 					///and the initializer is the same base class but with different bindings, error out the ass!!
@@ -4508,7 +4569,7 @@ void GDScriptAnalyzer::reduce_assignment(GDScriptParser::AssignmentNode *p_assig
 	GDScriptParser::DataType expected_value_type;
 	if (p_assignment->operation == GDScriptParser::AssignmentNode::OP_NONE) {
 		expected_value_type = local_assignee_type(p_assignment->assignee);
-		if (!expected_value_type.is_set() && is_closure_node(p_assignment->assigned_value) && is_unresolved_member_assignee(p_assignment->assignee)) {
+		if (!expected_value_type.is_set() && (is_closure_node(p_assignment->assigned_value) || is_constructor_call_node(p_assignment->assigned_value)) && is_unresolved_member_assignee(p_assignment->assignee)) {
 			reduce_expression(p_assignment->assignee);
 			assignee_reduced = true;
 			expected_value_type = p_assignment->assignee->type_constraint;
@@ -4706,7 +4767,7 @@ void GDScriptAnalyzer::reduce_assignment(GDScriptParser::AssignmentNode *p_assig
 				// non-variant assignee and incompatible result
 				mark_node_unsafe(p_assignment);
 				if (assignee_is_hard) {
-					if (is_type_compatible(op_type, assignee_type)) {
+					if (assignee_type.kind != GDScriptParser::DataType::GENERIC_TYPE && op_type.kind != GDScriptParser::DataType::GENERIC_TYPE && is_type_compatible(op_type, assignee_type)) {
 						// hard non-variant assignee and maybe compatible result
 						p_assignment->use_conversion_assign = true;
 					} else {
@@ -4774,7 +4835,20 @@ void GDScriptAnalyzer::reduce_await(GDScriptParser::AwaitNode *p_await) {
 
 #ifdef DEBUG_ENABLED
 	GDScriptParser::DataType to_await_type = p_await->to_await->type_constraint;
-	if (!to_await_type.is_coroutine && !to_await_type.is_variant() && to_await_type.builtin_type != Variant::SIGNAL) {
+
+	bool is_callable_call = false;
+	if (p_await->to_await->type == GDScriptParser::Node::CALL) {
+		const GDScriptParser::CallNode* await_call = static_cast<const GDScriptParser::CallNode*>(p_await->to_await);
+		if (await_call->function_name == SNAME("call") && await_call->callee && await_call->callee->type == GDScriptParser::Node::SUBSCRIPT) {
+			const GDScriptParser::SubscriptNode* callee_subscript = static_cast<const GDScriptParser::SubscriptNode*>(await_call->callee);
+			if (callee_subscript->base) {
+				const GDScriptParser::DataType& callee_base_type = callee_subscript->base->type_constraint;
+				is_callable_call = callee_base_type.kind == GDScriptParser::DataType::BUILTIN && callee_base_type.builtin_type == Variant::CALLABLE;
+			}
+		}
+	}
+
+	if (!is_callable_call && !to_await_type.is_coroutine && !to_await_type.is_variant() && to_await_type.builtin_type != Variant::SIGNAL) {
 		parser->push_warning(p_await, GDScriptWarning::REDUNDANT_AWAIT);
 	}
 #endif // DEBUG_ENABLED
@@ -5461,30 +5535,16 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 		/// [Monarch] Infer generic bindings from call arguments (Stuff.from(3) => T = int resolution chain)
 		HashMap<StringName, GDScriptParser::DataType> call_generic_bindings(base_type.generic_type_bindings);
 
+		const StringName member_lookup_name = is_constructor ? GDScriptLanguage::get_singleton()->strings._init : p_call->function_name;
+
 		GDScriptParser::FunctionNode* script_func = nullptr;
 		{
 			GDScriptParser::ClassNode* base_class = base_type.class_type;
 			while (base_class != nullptr) {
-				if (base_class->has_member(p_call->function_name)) {
-					const GDScriptParser::ClassNode::Member& member = base_class->get_member(p_call->function_name);
-					if (member.type == GDScriptParser::ClassNode::Member::FUNCTION) {
+				if (base_class->has_member(member_lookup_name)) {
+					const GDScriptParser::ClassNode::Member& member = base_class->get_member(member_lookup_name);
+					if (!is_constructor && member.type == GDScriptParser::ClassNode::Member::FUNCTION) {
 						script_func = member.function;
-					}
-
-					///found the function here, but we still need to translate bindings into
-					///this class's own generic namespace, so Shit[Ass] extends Box[T] means
-					///when we find unbox() on Box, call_generic_bindings is still {Ass: String},
-					///but Box's T is what the return type uses(!!!) so we do the translation now...
-
-					if (base_class->base_type.class_type != nullptr && !base_class->base_type.generic_type_bindings.is_empty()) {
-						HashMap<StringName, GDScriptParser::DataType> next_level_bindings;
-						for (const KeyValue<StringName, GDScriptParser::DataType>& E : base_class->base_type.generic_type_bindings) {
-							next_level_bindings[E.key] = call_generic_bindings.is_empty() ?
-													E.value :
-													resolve_generic_type(E.value, call_generic_bindings);
-						}
-						call_generic_bindings = next_level_bindings;
-
 					}
 					break;
 				}
@@ -5509,7 +5569,11 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 			ensure_cached_external_parsers_for_datatype(E.value, base_type.class_type, "Trying to resolve generic binding of call", p_call);
 		}
 
-		/// now we gotta seed call_generic_bindings from explicit type args given to us in the turbobrick
+		HashMap<StringName, GDScriptParser::DataType> declarer_bindings;
+		if (is_constructor) {
+			declarer_bindings = call_generic_bindings;
+			call_generic_bindings = base_type.generic_type_bindings;
+		}
 
 		bool has_turbobrick = p_call->has_explicit_generic_args;
 
@@ -5540,6 +5604,9 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 				return;
 			}
 
+			const bool is_class_level = script_func == nullptr || !script_func->has_generic_parameters();
+			HashMap<StringName, GDScriptParser::DataType> explicit_class_bindings;
+
 			for (int i = 0; i < got; i++) {
 				GDScriptParser::DataType arg_type = type_from_metatype(resolve_datatype(p_call->explicit_generic_args[i]));
 				const GDScriptParser::IdentifierNode* param = (*param_list)[i];
@@ -5557,7 +5624,18 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 					}
 				}
 
-				call_generic_bindings[param->name] = arg_type;
+				(is_class_level ? explicit_class_bindings : call_generic_bindings)[param->name] = arg_type;
+			}
+
+			if (!explicit_class_bindings.is_empty()) {
+				for (KeyValue<StringName, GDScriptParser::DataType>& E : call_generic_bindings) {
+					E.value = resolve_generic_type(E.value, explicit_class_bindings);
+				}
+				for (const KeyValue<StringName, GDScriptParser::DataType>& E : explicit_class_bindings) {
+					if (!call_generic_bindings.has(E.key)) {
+						call_generic_bindings[E.key] = E.value;
+					}
+				}
 			}
 		}
 
@@ -5571,7 +5649,9 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 			const bool param_needs_generic_validation = !is_callable_call && param_type_still_has_open_generics(param_type);
 			const bool param_is_trait_object = param_type.kind == GDScriptParser::DataType::TRAIT_OBJECT;
 			
-			/// First resolve parameter with known bindings from base
+			if (!declarer_bindings.is_empty()) {
+				param_type = resolve_generic_type(param_type, declarer_bindings);
+			}
 			if (!call_generic_bindings.is_empty()) {
 				param_type = resolve_generic_type(param_type, call_generic_bindings);
 			}
@@ -5700,6 +5780,19 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 		}
 
 
+		if (is_constructor && !has_turbobrick && base_type.kind == GDScriptParser::DataType::CLASS && base_type.class_type != nullptr && base_type.class_type->has_generic_parameters() && base_type.generic_type_bindings.is_empty()) {
+			HashMap<StringName, GDScriptParser::DataType> expected_bindings;
+			if (infer_bindings_from_expected_supertype(base_type.class_type, p_call->expected_constructed_type, expected_bindings)) {
+				GDScriptParser::ClassNode* declaring_class = base_type.class_type;
+				for (const KeyValue<StringName, GDScriptParser::DataType>& E : expected_bindings) {
+					const GDScriptParser::DataType* existing = call_generic_bindings.getptr(E.key);
+					if (existing == nullptr || type_contains_class_generic(*existing, declaring_class)) {
+						call_generic_bindings[E.key] = E.value;
+					}
+				}
+			}
+		}
+
 		p_call->generic_callee = (script_func != nullptr && script_func->has_generic_parameters()) ? script_func : nullptr;
 		p_call->generic_new_class = (is_constructor && base_type.kind == GDScriptParser::DataType::CLASS && base_type.class_type != nullptr && base_type.class_type->has_generic_parameters()) ? base_type.class_type : nullptr;
 
@@ -5771,36 +5864,7 @@ void GDScriptAnalyzer::reduce_call(GDScriptParser::CallNode *p_call, bool p_is_a
 		}
 
 		if (is_constructor && !call_generic_bindings.is_empty()) {
-			GDScriptParser::ClassNode* declaring_class = base_type.class_type;
-			if (declaring_class != nullptr && !declaring_class->base_type.generic_type_bindings.is_empty()) {
-				
-				///walk up thebinding map, then for each superclass to child mapping, if a concrete type was inferred,
-				///jot it down as the child's "property"
-				for (const KeyValue<StringName, GDScriptParser::DataType>& parent_binding : declaring_class->base_type.generic_type_bindings) {
-					const GDScriptParser::DataType* inferred = call_generic_bindings.getptr(parent_binding.key);
-					if (inferred == nullptr) {
-						continue;
-					}
-					GDScriptParser::DataType resolved_inferred = resolve_generic_type(*inferred, call_generic_bindings);
-					if (parent_binding.value.kind == GDScriptParser::DataType::GENERIC_TYPE) {
-						///superclass T maps to child's A, so write type under A
-						call_type.generic_type_bindings[parent_binding.value.generic_param] = resolved_inferred;
-					} else {
-						///superclass already has a concrete type, so the inferred type must match exactly!! 
-						///why? because generics are invariant!
-						if (!resolved_inferred.is_variant() && !check_type_compatibility(parent_binding.value, resolved_inferred, false, p_call, parser->current_class, parser->current_function)) {
-							push_error(vformat(
-								R"([Reginleif] Cannot use return value of type '%s': '%s' is fixed to '%s' in '%s'.)",
-								resolved_inferred.to_string(), parent_binding.key, parent_binding.value.to_string(), p_call->function_name),
-								p_call);
-							p_call->type_constraint = call_type;
-							return;
-						}
-						call_type.generic_type_bindings[parent_binding.key] = resolved_inferred;
-					}
-				}
-
-			} else {
+			{
 
 				///no remap needed, it lives on the class itself. but we still gotta check invariance
 				///against any bindings already fixed by the declared type (like Shitbox extends Box[Shit])
@@ -7266,6 +7330,9 @@ void GDScriptAnalyzer::reduce_identifier(GDScriptParser::IdentifierNode *p_ident
 }
 
 void GDScriptAnalyzer::reduce_with_expected(GDScriptParser::ExpressionNode* p_expression, const GDScriptParser::DataType& p_expected) {
+	if (is_constructor_call_node(p_expression)) {
+		static_cast<GDScriptParser::CallNode*>(p_expression)->expected_constructed_type = p_expected;
+	}
 	if (is_closure_node(p_expression)) {
 		expected_closure_type = p_expected;
 	}
@@ -8767,8 +8834,14 @@ bool GDScriptAnalyzer::get_function_signature(GDScriptParser::Node *p_source, bo
 			}
 		}
 
-		if (p_base_type.builtin_type == Variant::CALLABLE && p_base_type.has_callable_signature && !p_base_type.is_meta_type && p_function == SNAME("call")) {
-			r_return_type = p_base_type.callable_return[0];
+		if (p_base_type.builtin_type == Variant::CALLABLE && p_base_type.has_callable_signature && !p_base_type.is_meta_type && is_typed_callable_invoke_method(p_function)) {
+			if (typed_callable_invoke_returns_void(p_function)) {
+				r_return_type.type_source = GDScriptParser::DataType::ANNOTATED_EXPLICIT;
+				r_return_type.kind = GDScriptParser::DataType::BUILTIN;
+				r_return_type.builtin_type = Variant::NIL;
+			} else {
+				r_return_type = p_base_type.callable_return[0];
+			}
 			for (const GDScriptParser::DataType& param_type : p_base_type.callable_params) {
 				r_par_types.push_back(param_type);
 			}
@@ -9349,10 +9422,18 @@ bool GDScriptAnalyzer::check_type_compatibility(const GDScriptParser::DataType &
 		/// prevents you from coercing T -> int or something stupid like that
 		
 		if (is_generic_in_open_context(p_source, p_class) || is_generic_fn_in_open_context(p_source, p_func)) {
-			if (p_target.kind != GDScriptParser::DataType::GENERIC_TYPE) {
+			if (p_target.kind == GDScriptParser::DataType::GENERIC_TYPE) {
+				return true;
+			}
+			const GDScriptParser::IdentifierNode* open_decl = find_generic_decl(p_source);
+			if (open_decl == nullptr || open_decl->generic_upper_bound == nullptr) {
 				return false;
 			}
-			return true;
+			const GDScriptParser::DataType& open_upper = open_decl->generic_upper_bound->resolved_type;
+			if (!open_upper.is_set() || !open_upper.trait_bound_names.is_empty()) {
+				return false;
+			}
+			return check_type_compatibility(p_target, type_from_metatype(open_upper), p_allow_implicit_conversion, p_source_node, p_class, p_func, p_trait_analyzer);
 		}
 
 		///p_source is a closed generic belonging to some other random bumfuck function/class
@@ -9525,7 +9606,7 @@ bool GDScriptAnalyzer::check_type_compatibility(const GDScriptParser::DataType &
 				valid = false;
 			} else {
 				for (int i = 0; i < target_param_count; i++) {
-					if (!check_type_compatibility(p_source.callable_params[i], p_target.callable_params[i], false, nullptr, p_class, p_func, p_trait_analyzer)) {
+					if (!check_type_compatibility(p_source.callable_params[i], p_target.callable_params[i], p_allow_implicit_conversion, nullptr, p_class, p_func, p_trait_analyzer)) {
 						valid = false;
 						break;
 					}
@@ -9713,7 +9794,7 @@ void GDScriptAnalyzer::push_error(const String &p_message, const GDScriptParser:
 }
 
 void GDScriptAnalyzer::mark_node_unsafe(const GDScriptParser::Node *p_node) const {
-#ifdef DEBUG_ENABLED
+#ifdef TOOLS_ENABLED
 	if (p_node == nullptr) {
 		return;
 	}
@@ -9721,7 +9802,7 @@ void GDScriptAnalyzer::mark_node_unsafe(const GDScriptParser::Node *p_node) cons
 	for (int i = p_node->start_line; i <= p_node->end_line; i++) {
 		parser->unsafe_lines.insert(i);
 	}
-#endif // DEBUG_ENABLED
+#endif // TOOLS_ENABLED
 }
 
 void GDScriptAnalyzer::downgrade_node_type_source(GDScriptParser::ExpressionNode *p_node) {
@@ -9820,6 +9901,14 @@ void GDScriptAnalyzer::resolve_pending_lambda_bodies() {
 
 bool GDScriptAnalyzer::class_exists(const StringName &p_class) {
 	return ClassDB::class_exists(p_class) && ClassDB::is_class_exposed(p_class);
+}
+
+bool GDScriptAnalyzer::is_typed_callable_invoke_method(const StringName& p_method) {
+	return p_method == SNAME("call") || p_method == SNAME("call_deferred");
+}
+
+bool GDScriptAnalyzer::typed_callable_invoke_returns_void(const StringName& p_method) {
+	return p_method == SNAME("call_deferred");
 }
 
 Error GDScriptAnalyzer::resolve_inheritance() {
